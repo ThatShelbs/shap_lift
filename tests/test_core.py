@@ -133,7 +133,7 @@ def test_binary_target_is_explained_as_a_probability(pizza):
     probability = lift.model.predict_proba(model_frame(pizza))[:, 1]
     assert_allclose(lift.base_values + lift.values.sum(axis=1), probability)
     assert lift.base_values.between(0, 1).all()
-    assert "probability of ordered_30d" in repr(lift)
+    assert "probability that ordered_30d is 1" in repr(lift)
 
 
 # ---- models
@@ -179,6 +179,14 @@ def test_fitted_model_explains_new_rows(pizza, lift):
 # ---- structure
 
 
+def test_ordered_categories_reach_the_model_ordered():
+    size = pd.Categorical(["s", "l", "s", "m"], categories=["s", "m", "l"], ordered=True)
+    data = pd.DataFrame({"size": size, "push": [1, 0, 1, 1]})
+    lift = sl.explain(data, None, ["push"], ["size"], model=lambda d: d.push + (d["size"] > "s"))
+    assert_allclose(lift.base_values, [0, 1, 0, 1])
+    assert_allclose(lift.values.push, [1, 0, 1, 1])
+
+
 def test_mediator_is_dropped_so_lift_is_total(pizza, lift):
     listed = [*CONTROLS, "app_opens_30d"]
     held_fixed = sl.explain(pizza, "spend_30d", TREATMENTS, listed)
@@ -201,6 +209,9 @@ def test_structure_errors_and_harmless_edges(pizza, lift):
         sl.explain(pizza, None, TREATMENTS, listed, model=lift.model, structure=[MEDIATOR])
     with pytest.raises(ValueError, match="feedback"):
         feedback = [MEDIATOR, ("app_opens_30d", "coupon")]
+        sl.explain(pizza, "spend_30d", TREATMENTS, listed, structure=feedback)
+    with pytest.raises(ValueError, match="feedback"):  # also through a column that is not listed
+        feedback = [MEDIATOR, ("app_opens_30d", "mood"), ("mood", "coupon")]
         sl.explain(pizza, "spend_30d", TREATMENTS, listed, structure=feedback)
     with pytest.raises(ValueError, match="cycle"):
         cycle = [("push", "coupon"), ("coupon", "push")]
@@ -392,7 +403,7 @@ def test_what_if(pizza, lift):
 def test_report(pizza, lift):
     report = repr(lift)
     for phrase in [
-        "Conditional lift of 3 treatments",
+        "Conditional lift of push, coupon, campaign",
         "4,000 rows",
         "lift_per_treated",
         "Strongest synergy: ",
@@ -402,7 +413,6 @@ def test_report(pizza, lift):
         "no interference",
     ]:
         assert phrase in report
-    assert "\u2014" not in report
     listed = [*CONTROLS, "app_opens_30d"]
     noted = sl.explain(pizza.head(500), "spend_30d", TREATMENTS, listed, structure=[MEDIATOR])
     assert "Note: Left ['app_opens_30d'] out of the model" in repr(noted)

@@ -1,7 +1,11 @@
-"""Example data with known answers."""
+"""Example data: a simulation with known answers and two real randomized experiments."""
 
+import hashlib
+from io import BytesIO
 from itertools import product
 from math import factorial
+from pathlib import Path
+from urllib.request import urlopen
 
 import numpy as np
 import pandas as pd
@@ -90,7 +94,9 @@ def make_pizza(n=20_000, seed=0, randomized=False):
     when none).
     Mediator: app_opens_30d is counted after the push went out. A push raises it and it raises
     spend, so it is part of the push's effect and does not belong in the controls.
-    Targets: spend_30d (dollars) and ordered_30d (0 or 1).
+    Targets: spend_30d (dollars) and ordered_30d (0 or 1). They are two separate draws around
+    the same expected spend, so a customer can have ordered_30d = 0 and spend above zero, and
+    the noise makes a few spends negative.
     Truth: every column starting with "true_". true_lift_push, true_lift_coupon and
     true_lift_campaign split true_lift, the expected spend over true_baseline (no treatments).
     The true_p_ columns are the same split for the probability of ordering.
@@ -101,7 +107,7 @@ def make_pizza(n=20_000, seed=0, randomized=False):
     coins instead.
 
     >>> import shap_lift as sl
-    >>> pizza = sl.datasets.make_pizza()
+    >>> pizza = sl.datasets.make_pizza(2_000)
     >>> controls = ["orders_90d", "avg_basket", "household", "student", "app_user", "favorite"]
     >>> lift = sl.explain(pizza, "spend_30d", ["push", "coupon", "campaign"], controls)
     >>> sl.summary(lift).index.name
@@ -137,8 +143,10 @@ def make_pizza(n=20_000, seed=0, randomized=False):
     coupon = np.where(
         rng.binomial(1, p_coupon) == 1, rng.choice([2.0, 5.0, 10.0], n, p=[0.5, 0.3, 0.2]), np.nan
     )
+    # One uniform draw per customer picks the campaign whose slice of [0, 1) it lands in.
     names = np.array([None, "meat_feast", "veggie_garden", "family_night"], dtype=object)
-    campaign = names[(rng.random(n)[:, None] > p_campaign.cumsum(1)).sum(1)]
+    draw = rng.random(n)[:, None]
+    campaign = names[(draw > p_campaign.cumsum(axis=1)[:, :-1]).sum(axis=1)]
 
     pizza = pd.DataFrame(
         {
@@ -166,3 +174,57 @@ def make_pizza(n=20_000, seed=0, randomized=False):
         for name, column in _true_lift(pizza, value).items():
             pizza[prefix + name] = column
     return pizza
+
+
+def load_hillstrom():
+    """64,000 customers of an online shop, randomly sent a men's, a women's or no e-mail.
+
+    Kevin Hillstrom's MineThatData e-mail challenge (2008). Controls: recency (months since the
+    last purchase), history (dollars spent last year), history_segment, mens, womens (bought
+    from that range last year), zip_code, newbie, channel. Treatment: email (null means none).
+    Targets for the two weeks after: visit and conversion (0 or 1), spend (dollars).
+    Downloaded once and kept in ~/.cache/shap_lift.
+    """
+    data = _download(
+        "https://github.com/maks-sh/scikit-uplift-data/releases/download/hillstrom-v1/hillstorm_no_indices.csv.gz",
+        "bab6578f60db5d792f1c2372c502f029152a5249cf5ea84390f3b7f885d7234f",
+        compression="gzip",
+    ).rename(columns={"segment": "email"})
+    data["email"] = data.email.map({"Mens E-Mail": "mens", "Womens E-Mail": "womens"})
+    data["zip_code"] = data.zip_code.replace("Surburban", "Suburban")  # typo in the original
+    return data
+
+
+def load_thornton():
+    """2,825 people in rural Malawi offered a random cash amount to pick up an HIV test result.
+
+    Rebecca Thornton, "The Demand for, and Impact of, Learning HIV Status", American Economic
+    Review 2008. Controls: distance (km to the results center), age, hiv2004 (1 if positive,
+    0 if negative, and -1 on a few rows, which the source does not explain), village.
+    Treatment: cash (dollars, 0 means no incentive). Target: got_results (0 or 1). Rows with
+    missing values are dropped. Downloaded once and kept in ~/.cache/shap_lift.
+    """
+    data = _download(
+        "https://vincentarelbundock.github.io/Rdatasets/csv/causaldata/thornton_hiv.csv",
+        "02f6ddae15abbd80aa9f56872a922cca4bcbba4ea0af1eac5fcce062df079522",
+    )
+    names = {
+        "villnum": "village",
+        "distvct": "distance",
+        "age": "age",
+        "hiv2004": "hiv2004",
+        "tinc": "cash",
+        "got": "got_results",
+    }
+    return data[list(names)].rename(columns=names).dropna().reset_index(drop=True)
+
+
+def _download(url, sha256, **read_options):
+    """Read a CSV from the web, keeping a copy. The checksum makes sure the data is unchanged."""
+    path = Path.home() / ".cache" / "shap_lift" / url.split("/")[-1]
+    content = path.read_bytes() if path.exists() else urlopen(url).read()
+    if hashlib.sha256(content).hexdigest() != sha256:
+        raise ValueError(f"{url} does not match the expected data. Delete {path} if it exists.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    return pd.read_csv(BytesIO(content), **read_options)

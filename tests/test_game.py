@@ -218,9 +218,8 @@ def test_evaluations_count_every_model_call():
     *_, combos, evaluations = game.lift_values(counting, X, off, active)
     assert evaluations.sum() == sum(calls) == (2 ** active.sum(1)).sum()
     # A combination is evaluated once for every row whose own combination contains it.
-    pattern = active @ (1 << np.arange(4))
     for c, count in zip(combos, evaluations, strict=True):
-        assert count == (pattern & c == c).sum()
+        assert count == active[:, c].all(axis=1).sum()
 
 
 # ---- ordered credit

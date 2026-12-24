@@ -3,8 +3,6 @@
 The reference in this file never touches shap_lift.game. It writes each coalition of a row's
 active treatments out as a real DataFrame row, asks the model, and walks every allowed ordering
 of the players. It is slow and obvious on purpose.
-
-A test marked FINDING fails because of a defect in src, not in the test.
 """
 
 import dataclasses
@@ -98,11 +96,10 @@ def random_model(seed, columns, pairwise_only=False):
             if is_numeric_dtype(frame[c]):
                 x = frame[c].to_numpy(float)
                 Z[:, j] = np.where(np.isnan(x), null[j], np.tanh(scale[j] * x / 10))
-            else:
-                Z[:, j] = [
-                    null[j] if pd.isna(s) else level[j, sum(map(ord, s)) % 8]
-                    for s in frame[c].astype(object)
-                ]
+            else:  # a category column: the effect of a level depends on its name
+                names = frame[c].cat.categories
+                effect = np.array([level[j, sum(map(ord, s)) % 8] for s in names] + [null[j]])
+                Z[:, j] = effect[frame[c].cat.codes]  # code -1 is null, the last entry
         y = Z @ a + np.einsum("ni,ij,nj->n", Z, b, Z)
         if not pairwise_only:
             y += np.sin(Z.sum(1)) + 2 * Z[:, -3:].prod(1)
@@ -130,17 +127,21 @@ def labels(on, treatments):
     return [" + ".join(names[row]) or "none" for row in on]
 
 
-def model_frame(data, columns, observed=None):
+def model_frame(data, treatments, controls, observed=None):
     """What a model is promised: numbers as floats, everything else as category dtype.
 
-    The column types and category levels come from `observed`, the data the model learned
-    from. That is `data` itself except in a what-if.
+    The column types, category levels and off values come from `observed`, the data the
+    model learned from. That is `data` itself except in a what-if. Every off cell of a number
+    treatment holds the column's one off value: null if the observed column has nulls, else 0.
     """
     observed = data if observed is None else observed
     out = pd.DataFrame(index=range(len(data)))
-    for c in columns:
+    for c in controls + treatments:
         if is_numeric_dtype(observed[c]):
             out[c] = data[c].to_numpy(float, na_value=np.nan)
+            if c in treatments:
+                off = np.nan if observed[c].isna().any() else 0.0
+                out[c] = out[c].where(out[c].notna() & (out[c] != 0), off)
         else:
             dtype = observed[c].dtype
             if not isinstance(dtype, pd.CategoricalDtype):
@@ -153,8 +154,8 @@ def game_values(f, data, treatments, controls, observed=None):
     """v[i][S]: the model's answer for row i with only the treatments in S left on.
 
     S is a frozenset of treatment positions out of the row's active treatments. A switched-off
-    cell becomes null when the observed column has nulls or is not a number, else 0. Cells
-    that were already off stay as they are.
+    cell becomes null when the observed column has nulls or is not a number, else 0, the
+    value model_frame already wrote into the cells that were off to begin with.
     """
     observed = data if observed is None else observed
     on = is_on(data, treatments)
@@ -164,7 +165,7 @@ def game_values(f, data, treatments, controls, observed=None):
         for size in range(on[i].sum() + 1)
         for S in combinations(np.flatnonzero(on[i]).tolist(), size)
     ]
-    rows = model_frame(data, controls + treatments, observed).iloc[[i for i, _ in calls]]
+    rows = model_frame(data, treatments, controls, observed).iloc[[i for i, _ in calls]]
     rows = rows.reset_index(drop=True)
     for j, t in enumerate(treatments):
         switched_off = np.array([on[i, j] and j not in S for i, S in calls])
@@ -218,6 +219,33 @@ def shapley_by_subsets(v, on):
     return phi
 
 
+def shapley_by_columns(f, data, treatments, controls):
+    """A second reference, fast enough for many rows: every treatment column is a player.
+
+    A treatment that is off adds nothing when it joins. A player that never adds anything gets
+    0 and does not change what the others get, so playing all k columns gives the same split
+    as playing only the row's active ones.
+    """
+    k, on = len(treatments), is_on(data, treatments)
+    frame = model_frame(data, treatments, controls)
+    v = {}
+    for size in range(k + 1):
+        for S in map(frozenset, combinations(range(k), size)):
+            rows = frame.copy()
+            for j, t in enumerate(treatments):
+                if j not in S:
+                    null_off = not is_numeric_dtype(data[t]) or data[t].isna().any()
+                    rows[t] = rows[t].where(~on[:, j], np.nan if null_off else 0.0)
+            v[S] = np.asarray(f(rows), float)
+    phi = np.zeros(on.shape)
+    for j in range(k):
+        for S in v:
+            if j not in S:
+                weight = factorial(len(S)) * factorial(k - len(S) - 1) / factorial(k)
+                phi[:, j] += weight * (v[S | {j}] - v[S])
+    return phi, v[frozenset()]
+
+
 def interaction_by_subsets(v, on):
     """Shapley interaction index of every pair, summed over rows, and the rows holding both."""
     k = on.shape[1]
@@ -247,15 +275,10 @@ def assert_lift_is_true(lift, f, data, treatments, controls, edges=(), observed=
     assert_allclose(lift.values.to_numpy(), phi, atol=1e-9)
     assert_allclose(lift.base_values.to_numpy(), [v[i][frozenset()] for i in range(len(v))])
     assert (lift.values.to_numpy()[~on] == 0).all()  # exactly zero, not nearly zero
-    as_observed = f(model_frame(data, controls + treatments, observed))
+    as_observed = f(model_frame(data, treatments, controls, observed))
     assert_allclose(
         lift.base_values.to_numpy() + lift.values.to_numpy().sum(1), as_observed, atol=1e-9
     )
-
-
-def has_two_offs(column):
-    """A number column holding both nulls and zeros. Its rows have two different "off" cells."""
-    return is_numeric_dtype(column) and column.isna().any() and (column == 0).any()
 
 
 def spy(f, data, treatments, controls):
@@ -353,12 +376,13 @@ def test_public_names_and_signatures():
         "(data, target, treatments, controls, model=None, structure=None)"
     )
     assert str(inspect.signature(sl.summary)) == "(lift, by=None)"
-    assert str(inspect.signature(sl.what_if)) == "(lift, **treatments)"
+    assert str(inspect.signature(sl.what_if)) == "(lift, /, **treatments)"
     assert str(inspect.signature(sl.datasets.make_pizza)) == ("(n=20000, seed=0, randomized=False)")
     assert [field.name for field in dataclasses.fields(sl.Lift)] == [
         "values",
         "base_values",
         "data",
+        "observed",
         "target",
         "treatments",
         "controls",
@@ -379,6 +403,17 @@ def test_the_two_references_agree():
     treatments = list(data.columns[3:])
     v, on = game_values(random_model(0, CONTROLS + treatments), data, treatments, CONTROLS)
     assert_allclose(shapley_by_orderings(v, on), shapley_by_subsets(v, on), atol=1e-12)
+
+
+def test_the_column_reference_agrees_too():
+    rng = np.random.default_rng(1)
+    data = random_frame(rng, 25, KINDS)
+    treatments = list(data.columns[3:])
+    f = random_model(1, CONTROLS + treatments)
+    v, on = game_values(f, data, treatments, CONTROLS)
+    phi, base = shapley_by_columns(f, data, treatments, CONTROLS)
+    assert_allclose(phi, shapley_by_subsets(v, on), atol=1e-12)
+    assert_allclose(base, [v[i][frozenset()] for i in range(len(v))])
 
 
 def test_a_game_worked_by_hand():
@@ -489,11 +524,8 @@ def test_what_if_everyone_gets_a_treatment(case):
         assert_support_is_true(scenario, case.calls, case.data)  # counted on the observed rows
         assert_frame_equal(scenario.data, edited, check_dtype=False)
         assert scenario.model is case.model and scenario.controls == CONTROLS
-        # Nothing about "all treatments off" changed, so the base values cannot move. (They do
-        # for a column with both nulls and zeros: an observed 0 stays 0, a switched-off cell
-        # becomes null.)
-        if not has_two_offs(case.data[t]):
-            assert_allclose(scenario.base_values, case.lift.base_values)
+        # Nothing about "all treatments off" changed, so the base values cannot move.
+        assert_allclose(scenario.base_values, case.lift.base_values)
         assert not scenario.values[t].eq(0).all()
         repr(scenario), sl.summary(scenario, by="region")
 
@@ -505,8 +537,7 @@ def test_what_if_nobody_gets_a_treatment(case):
         off = None if null_off else 0
         scenario = sl.what_if(case.lift, **{t: off})
         assert (scenario.values[t] == 0).all()
-        if not has_two_offs(case.data[t]):
-            assert_allclose(scenario.base_values, case.lift.base_values, err_msg=t)
+        assert_allclose(scenario.base_values, case.lift.base_values, err_msg=t)
         # The same game as switching the column off by hand in the data.
         expected = sl.explain(
             case.data.assign(**{t: off}), None, case.treatments, CONTROLS, model=case.f
@@ -516,14 +547,10 @@ def test_what_if_nobody_gets_a_treatment(case):
 
 
 def test_what_if_off_means_the_off_value_of_the_column():
-    # FINDING: fails. what_if writes the keyword value into the column as it is, so "off"
-    # reaches the model in an encoding it was never shown.
-    #   push has no nulls, so its off value is 0, yet what_if(lift, push=None) scores every
-    #   row with a null push.
-    #   coupon is off when null, yet what_if(lift, coupon=0) scores every row with a coupon
-    #   of 0 dollars.
-    # In both cases the treatment gets zero lift while base_values, the "all treatments off"
-    # prediction, moves away from lift.base_values.
+    # None and 0 both mean off, and the model must get the column's own off value either way.
+    #   push has no nulls, so its off value is 0, also for what_if(lift, push=None).
+    #   coupon is off when null, also for what_if(lift, coupon=0).
+    # base_values, the "all treatments off" prediction, must not move.
     data = pd.DataFrame({"x": [1.0, 2.0, 3.0], "push": [1, 0, 1], "coupon": [5.0, np.nan, np.nan]})
 
     def model(d):  # a null push is not a 0 push, a null coupon is not a $0 coupon
@@ -553,6 +580,55 @@ def test_what_if_matches_explain_on_an_edited_frame(case):
     assert scenario.pairs.equals(expected.pairs)
 
 
+# ---- many rows
+
+
+def test_many_rows_in_several_batches_with_roles_in_any_order():
+    rng = np.random.default_rng(2)
+    data = random_frame(rng, 6000, KINDS, share_on=0.8)
+    data.index = random_index("labels", len(data), rng)
+    treatments = rng.permutation(data.columns[3:]).tolist()  # not the order of the data
+    controls = CONTROLS[::-1]
+    f = random_model(2, controls + treatments)
+    batches = []
+
+    def model(frame):
+        assert list(frame.columns) == controls + treatments
+        batches.append(len(frame))
+        return f(frame)
+
+    lift = sl.explain(data, None, treatments, controls, model=model)
+    m = is_on(data, treatments).sum(1)
+    assert sum(batches) == (2**m).sum() and max(batches) <= 2**17
+    assert len(batches) > len(np.unique(m))  # some group of rows was split across batches
+
+    phi, base = shapley_by_columns(f, data, treatments, controls)
+    assert_allclose(lift.values.to_numpy(), phi, atol=1e-9)
+    assert_allclose(lift.base_values, base)
+    assert lift.values.index.equals(data.index) and list(lift.values.columns) == treatments
+    on = is_on(data, treatments)
+    assert_summary(sl.summary(lift), summary_by_hand(lift.values, on))
+    assert lift.support.rows.sum() == len(data)  # every observed combination was evaluated
+    assert not lift.support.thin.all() and lift.support.evaluations.sum() == sum(batches)
+
+
+def test_more_than_64_treatments():
+    # Treatment combinations must not be packed into one 64-bit integer: the 65th treatment
+    # column and later ones would be switched off in every model call.
+    k = 70
+    rng = np.random.default_rng(0)
+    on = np.zeros((50, k), int)
+    for row in on:
+        row[rng.choice(k, 3, replace=False)] = 1  # three treatments per row
+    treatments = [f"t{j}" for j in range(k)]
+    data = pd.DataFrame(on, columns=treatments).assign(x=1.0)
+    worth = np.arange(1, k + 1.0)  # treatment j adds j + 1
+
+    lift = sl.explain(data, None, treatments, ["x"], model=lambda d: d[treatments] @ worth)
+    assert_allclose(lift.values.to_numpy(), on * worth, atol=1e-9)
+    assert lift.support.rows.sum() == 50
+
+
 # ---- edge frames
 
 
@@ -579,7 +655,7 @@ def test_nobody_is_treated():
     model, calls = spy(f, data, treatments, CONTROLS)
     lift = sl.explain(data, None, treatments, CONTROLS, model=model)
     assert (lift.values == 0).all(axis=None) and lift.values.shape == (50, 7)
-    assert_allclose(lift.base_values, f(model_frame(data, CONTROLS + treatments)))
+    assert_allclose(lift.base_values, f(model_frame(data, treatments, CONTROLS)))
     assert calls == {"none": 50} and len(lift.pairs) == 0
     assert lift.support.to_dict("records") == [
         {"combination": "none", "rows": 50, "evaluations": 50, "thin": False}
@@ -619,7 +695,7 @@ def test_one_treatment_and_no_controls():
     data = pd.DataFrame({"dose": [0.0, 1.0, 4.0, np.nan]}, index=list("wxyz"))
     lift = sl.explain(data, None, ["dose"], [], model=lambda d: 3 + d.dose.fillna(-1))
     assert_allclose(lift.values.dose, [0, 2, 5, 0])  # off is null here, worth 3 - 1 = 2
-    assert_allclose(lift.base_values, [3, 2, 2, 2])  # an observed 0 stays 0
+    assert_allclose(lift.base_values, [2, 2, 2, 2])  # an observed 0 is scored as null too
     assert len(lift.pairs) == 0
 
 
@@ -642,8 +718,21 @@ def test_nullable_pandas_dtypes(dtype):
     data["t"] = pd.array([1, 0, None, 1], dtype=dtype)
     lift = sl.explain(data, None, ["t"], ["x"], model=lambda d: d.x * d.t.fillna(-1))
     assert_allclose(lift.values.t, [2, 0, 0, 8])  # off is null: x - (-x)
-    assert_allclose(lift.base_values, [-1, 0, -3, -4])
+    assert_allclose(lift.base_values, [-1, -2, -3, -4])  # the 0 is scored as null
     assert sl.summary(lift).treated.t == 2
+
+
+def test_true_false_column_with_missing_values():
+    # pandas stores True / False / None as object dtype. It is still a flag, not a campaign
+    # name with the levels False and True: rows with False are not treated.
+    data = pd.DataFrame({"x": [1.0, 2.0, 3.0, 4.0], "sent": [True, False, None, True]})
+    assert data.sent.dtype == object
+    lift = sl.explain(data, None, ["sent"], ["x"], model=lambda d: d.x)
+    assert sl.summary(lift).treated.sent == 2
+    assert dict(zip(lift.support.combination, lift.support.rows, strict=True)) == {
+        "none": 2,
+        "sent": 2,
+    }
 
 
 # ---- what counts as a model
@@ -685,7 +774,7 @@ def survey():
     rng = np.random.default_rng(8)
     data = random_frame(rng, 1500, ["binary", "amount_nan", "text", "bool"])
     treatments = list(data.columns[3:])
-    signal = random_model(8, CONTROLS + treatments)(model_frame(data, CONTROLS + treatments))
+    signal = random_model(8, CONTROLS + treatments)(model_frame(data, treatments, CONTROLS))
     data["y"] = signal + rng.normal(0, 0.3, len(data))
     data["won"] = (data.y > data.y.median()).astype(int)
     return data, treatments
@@ -696,7 +785,7 @@ def test_default_regressor_is_plain_sklearn_and_values_are_true(survey):
     lift = sl.explain(data, "y", treatments, CONTROLS)
     assert type(lift.model) is HistGradientBoostingRegressor and lift.target == "y"
 
-    frame = model_frame(data, CONTROLS + treatments)
+    frame = model_frame(data, treatments, CONTROLS)
     mine = HistGradientBoostingRegressor(random_state=0).fit(frame, data.y)
     assert_allclose(lift.model.predict(frame), mine.predict(frame))
     assert_lift_is_true(lift, lift.model.predict, data, treatments, CONTROLS)
@@ -720,7 +809,7 @@ def test_two_valued_target_is_explained_as_a_probability(survey, coding):
     def probability(frame):
         return lift.model.predict_proba(frame)[:, 1]
 
-    frame = model_frame(data, CONTROLS + treatments)
+    frame = model_frame(data, treatments, CONTROLS)
     mine = HistGradientBoostingClassifier(random_state=0).fit(frame, data.won)
     assert_allclose(probability(frame), mine.predict_proba(frame)[:, 1])
     assert_lift_is_true(lift, probability, data, treatments, CONTROLS)
@@ -730,9 +819,8 @@ def test_two_valued_target_is_explained_as_a_probability(survey, coding):
 
 
 def test_two_valued_target_in_dollars_and_cents(survey):
-    # FINDING: fails with sklearn's "Unknown label type: continuous". Two unique values
-    # select the classifier, and sklearn classifiers refuse a float target that is not whole
-    # numbers. Revenue of 0 or 49.99 is such a target.
+    # Two unique values select the classifier, and sklearn classifiers refuse a float target
+    # that is not whole numbers. Revenue of 0 or 49.99 is such a target.
     data, treatments = survey
     data = data.head(700).assign(revenue=lambda d: d.won * 49.99)
     lift = sl.explain(data, "revenue", treatments, CONTROLS)
@@ -768,9 +856,8 @@ def test_fitted_model_explains_new_rows(survey):
 
 
 def test_fitted_model_explains_the_treated_rows_alone(survey):
-    # FINDING: fails. The off value is read from the rows passed in. Among rows that all hold
-    # an amount the column has no null left, so "off" becomes 0, a value the fitted model
-    # never saw. The same row and the same model then give a different lift.
+    # Among rows that all hold an amount the column has no null left. The default model
+    # remembers that off is null there, so the same row and the same model give the same lift.
     data, treatments = survey
     lift = sl.explain(data, "y", treatments, CONTROLS)
     amount = treatments[1]
@@ -918,7 +1005,7 @@ def test_synergy_of_two_treatments_is_together_minus_solo():
     lift = sl.explain(data, None, treatments, CONTROLS, model=f)
 
     both = data[data[a].notna() & data[b].notna()]
-    frame = model_frame(both, CONTROLS + treatments, data)
+    frame = model_frame(both, treatments, CONTROLS, data)
     together = f(frame) - f(frame.assign(**{a: np.nan, b: np.nan}))
     solo_a = f(frame.assign(**{b: np.nan})) - f(frame.assign(**{a: np.nan, b: np.nan}))
     solo_b = f(frame.assign(**{a: np.nan})) - f(frame.assign(**{a: np.nan, b: np.nan}))
@@ -992,7 +1079,7 @@ def test_sampled_rows_add_up_and_exact_rows_stay_exact(wide):
     v, on = game_values(f, data, treatments, CONTROLS)
     exact = shapley_by_subsets(v, on)
 
-    as_observed = f(model_frame(data, CONTROLS + treatments))
+    as_observed = f(model_frame(data, treatments, CONTROLS))
     assert_allclose(lift.base_values + lift.values.sum(axis=1), as_observed, atol=1e-9)
     assert (lift.values.to_numpy()[~on] == 0).all()
     assert_allclose(lift.values.to_numpy()[m <= 8], exact[m <= 8], atol=1e-9)
@@ -1165,13 +1252,52 @@ def test_explain_with_the_noiseless_function_returns_the_truth(pizza, prefix, va
 
     # Summary by a treatment column reports its levels, and by any other column of the data.
     assert_summary(sl.summary(lift), summary_by_hand(lift.values, is_on(pizza, PIZZA_TREATMENTS)))
-    for by in ["campaign", "coupon", "push", "favorite", "household", "avg_basket", "spend_30d"]:
+    for by in ["campaign", "coupon", "push", "favorite", "household", "avg_basket", "orders_90d"]:
         assert_summary_by(lift, by)
     assert set(sl.summary(lift, by="campaign").index.get_level_values(0)) == {
         "meat_feast",
         "veggie_garden",
         "family_night",
     }
+
+
+@pytest.mark.parametrize("prefix, value", PIZZA_TRUTH, ids=["spend", "probability"])
+@pytest.mark.parametrize(
+    "edges",
+    [[("push", "coupon")], [("campaign", "coupon"), ("coupon", "push")], [("coupon", "campaign")]],
+    ids=str,
+)
+def test_pizza_ordered_credit_matches_the_allowed_orderings(pizza, prefix, value, edges):
+    lift = sl.explain(pizza, None, PIZZA_TREATMENTS, PIZZA_CONTROLS, model=value, structure=edges)
+    before = {
+        (PIZZA_TREATMENTS[a], PIZZA_TREATMENTS[b]) for a, b in closure(edges, PIZZA_TREATMENTS)
+    }
+    credit = pizza_shapley(pizza, value, before)
+    assert_allclose(lift.values.to_numpy(), credit.to_numpy(), atol=1e-10)
+    # The total is the same true lift, only its split moves.
+    assert_allclose(lift.values.sum(axis=1), pizza[prefix + "lift"], atol=1e-10)
+    moved = np.abs(credit.to_numpy() - pizza_shapley(pizza, value).to_numpy()).max()
+    assert moved > 0.01
+
+
+@pytest.mark.parametrize("prefix, value", PIZZA_TRUTH, ids=["spend", "probability"])
+def test_pizza_pairs_match_the_interaction_index(pizza, prefix, value):
+    lift = sl.explain(pizza, None, PIZZA_TREATMENTS, PIZZA_CONTROLS, model=value)
+    assert len(lift.pairs) == 3
+    assert lift.pairs.total_synergy.abs().is_monotonic_decreasing  # strongest pair first
+    for pair in lift.pairs.itertuples():
+        rows, total = pizza_synergy(pizza, value, pair.treatment_a, pair.treatment_b)
+        assert pair.rows_with_both == rows
+        assert_allclose(pair.total_synergy, total, atol=1e-8)
+        assert_allclose(pair.synergy_per_row, total / rows, atol=1e-10)
+
+    if prefix == "true_":  # the structure the data was built with, in dollars
+        synergy = lift.pairs.set_index(["treatment_a", "treatment_b"]).total_synergy
+        both = pizza[(pizza.push == 1) & pizza.coupon.notna()]
+        # A push adds $3 times the coupon's dose curve, 1 - exp(-dollars / 4).
+        assert_allclose(synergy["push", "coupon"], (3 * (1 - np.exp(-both.coupon / 4))).sum())
+        assert synergy["coupon", "campaign"] < -1000  # a coupon on an order the campaign had won
+        assert_allclose(synergy["push", "campaign"], 0, atol=1e-8)
 
 
 def test_pizza_outcomes_are_centered_on_the_truth(pizza):
@@ -1289,7 +1415,7 @@ def test_what_if_on_pizza_is_the_model_scored_on_the_edited_rows(pizza_lift, sce
     assert_lift_is_true(
         part, model.predict, edited.head(250), PIZZA_TREATMENTS, PIZZA_CONTROLS, observed=pizza
     )
-    frame = model_frame(edited, PIZZA_CONTROLS + PIZZA_TREATMENTS, pizza)
+    frame = model_frame(edited, PIZZA_TREATMENTS, PIZZA_CONTROLS, pizza)
     assert_allclose(result.base_values + result.values.sum(axis=1), model.predict(frame))
     assert_allclose(result.base_values, pizza_lift.base_values)
     assert result.target == "spend_30d" and result.model is model
@@ -1306,20 +1432,34 @@ def test_what_if_on_pizza_is_the_model_scored_on_the_edited_rows(pizza_lift, sce
     ids=str,
 )
 def test_what_if_off_on_pizza_is_the_model_scored_without_the_treatment(pizza_lift, t, off):
-    # FINDING: fails for push=None and coupon=0, the two spellings of "off" that are not the
-    # column's own. The gradient boosting model never saw a null push or a $0 coupon. It
-    # scores them like a push sent and a small coupon, so "nobody gets it" comes out with
-    # higher spend than the correct scenario. See
-    # test_what_if_off_means_the_off_value_of_the_column.
+    # Includes push=None and coupon=0, the two spellings of "off" that are not the column's
+    # own. The gradient boosting model never saw a null push or a $0 coupon.
+    # See test_what_if_off_means_the_off_value_of_the_column.
     pizza, model = pizza_lift.data, pizza_lift.model
     result = sl.what_if(pizza_lift, **{t: off})
     assert (result.values[t] == 0).all()
     assert_allclose(result.base_values, pizza_lift.base_values)
     edited = pizza.assign(**{t: PIZZA_OFF[t]})
-    frame = model_frame(edited, PIZZA_CONTROLS + PIZZA_TREATMENTS, pizza)
+    frame = model_frame(edited, PIZZA_TREATMENTS, PIZZA_CONTROLS, pizza)
     assert_allclose(result.base_values + result.values.sum(axis=1), model.predict(frame))
 
 
 def test_what_if_rejects_a_campaign_nobody_ran(pizza_lift):
     with pytest.raises(ValueError):
         sl.what_if(pizza_lift, campaign="meat_fest")
+
+
+def test_what_if_on_top_of_a_what_if(pizza_lift):
+    # The second what_if must read the off values and the support counts from the observed
+    # data (lift.observed), not from the first scenario's rows, where coupon has no null left.
+    together = sl.what_if(pizza_lift, coupon=5, push=1)
+    in_steps = sl.what_if(sl.what_if(pizza_lift, coupon=5), push=1)
+    assert_frame_equal(in_steps.data, together.data)
+    assert_allclose(in_steps.values, together.values, atol=1e-9)
+    assert_frame_equal(in_steps.support, together.support)
+
+
+def test_what_if_rejects_a_name_that_is_not_a_treatment(pizza_lift):
+    # A misspelled keyword must not become a new column of the data.
+    with pytest.raises((ValueError, KeyError, TypeError)):
+        sl.what_if(pizza_lift, cupon=5)

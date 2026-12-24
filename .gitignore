@@ -7,6 +7,7 @@ dist/
 
 # Environments and tool caches
 .venv/
+.claude/
 .pytest_cache/
 .ruff_cache/
 .ipynb_checkpoints/

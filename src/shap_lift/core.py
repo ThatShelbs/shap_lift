@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
-from pandas.api.types import is_numeric_dtype
+from pandas.api.types import infer_dtype, is_numeric_dtype
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 
 from . import game
@@ -12,32 +12,54 @@ from . import game
 MIN_ROWS = 30  # a treatment combination observed in fewer rows than this is flagged as thin
 
 
-@dataclass(repr=False, eq=False)
+@dataclass(eq=False)  # == between two Lifts would compare DataFrames cell by cell
 class Lift:
-    """What explain() returns. Plain data. print(lift) gives a short report."""
+    """What explain() returns. Plain data. print(lift) gives a short report.
 
-    values: pd.DataFrame  # (rows, treatments) lift of each treatment, exactly 0 where it is off
-    base_values: pd.Series  # prediction for each row with every treatment off
-    data: pd.DataFrame  # the rows that were explained
+    values       DataFrame (rows x treatments), the lift of each treatment, exactly 0 where off
+    base_values  Series, the prediction for each row with every treatment off
+    data         the rows that were explained
+    observed     the rows as they were observed. The same as data, except after what_if.
+    target       as given
+    treatments   as given
+    controls     the controls the model uses (mediators removed)
+    model        the fitted default model, or yours
+    structure    (cause, effect) pairs as given
+    pairs        one row per treatment pair that occurs together: treatment_a, treatment_b,
+                 rows_with_both, synergy_per_row, total_synergy. Synergy is the lift of both
+                 together minus the two solo lifts (the Shapley interaction index when more
+                 treatments are on), strongest first. Ordered credit does not change it.
+    support      one row per on/off combination the model was asked about: combination,
+                 rows (how often it was observed), evaluations (model calls), thin
+                 (rows < 30). It counts on/off patterns, not amounts or campaign names.
+    notes        plain-language warnings, also printed in the report
+    """
+
+    values: pd.DataFrame
+    base_values: pd.Series
+    data: pd.DataFrame
+    observed: pd.DataFrame
     target: str | None
-    treatments: list
-    controls: list  # the controls the model uses (mediators removed)
+    treatments: list[str]
+    controls: list[str]
     model: object
-    structure: list  # (cause, effect) pairs as given
-    pairs: pd.DataFrame  # synergy of each treatment pair among rows that got both
-    support: pd.DataFrame  # every on/off combination the game evaluated, and how often it was seen
-    notes: list
+    structure: list[tuple[str, str]]
+    pairs: pd.DataFrame
+    support: pd.DataFrame
+    notes: list[str]
 
     def __repr__(self):
         unit = self.target or "the model output"
-        if hasattr(self.model, "predict_proba"):
-            unit = f"the probability of {unit}"
+        if self.target and hasattr(self.model, "predict_proba"):
+            # The class that sorts last: 1, True, "yes".
+            unit = f"the probability that {unit} is {_plain(self.observed[unit]).max()}"
         report = [
-            f"Conditional lift of {len(self.treatments)} treatments over doing nothing, "
+            f"Conditional lift of {', '.join(self.treatments)} over doing nothing, "
             f"{len(self.data):,} rows, in units of {unit}.",
             "",
             summary(self).to_string(
-                float_format=lambda x: f"{x:,.0f}" if abs(x) >= 100 else f"{x:.3g}"
+                float_format=lambda x: f"{x:,.0f}" if abs(x) >= 100 else f"{x:.3g}",
+                formatters={"treated": "{:,}".format},
             ),
         ]
         if len(self.pairs):
@@ -48,11 +70,11 @@ class Lift:
                 f"{top.synergy_per_row:+.3g} per row over {top.rows_with_both:,} rows with both.",
             ]
         report += ["", *[f"Note: {note}" for note in self.notes]]
-        report.append(
+        report += [
             "Assumes no unmeasured confounding given the controls, every evaluated combination "
-            "plausible for the row, controls measured before treatment, and no interference "
-            "between rows."
-        )
+            "plausible for the row,",
+            "controls measured before treatment, and no interference between rows.",
+        ]
         return "\n".join(report)
 
 
@@ -60,11 +82,13 @@ def explain(data, target, treatments, controls, model=None, structure=None):
     """Split each row's predicted lift over doing nothing among the treatments it received.
 
     data        DataFrame, one row per unit (customer, account, ...)
-    target      outcome column. Two unique values means a probability model. May be None when
-                a model is given.
-    treatments  columns for things you did. The type is read from the column: a number or bool
-                is off when null or 0, anything else (a campaign name) is off when null.
-    controls    columns measured before treatment that explain the target
+    target      outcome column. With two unique values a classifier is fitted and lifts are in
+                probability of the value that sorts last (1, True). May be None when a model
+                is given.
+    treatments  list of columns for things you did. The type is read from the column: a number
+                or bool is off when null or 0, anything else (a campaign name) is off when
+                null, so "no" as text counts as a treatment.
+    controls    list of columns measured before treatment that explain the target
     model       optional fitted estimator or function. It is called with a DataFrame of
                 controls + treatments (numbers as floats, text as category dtype) and its
                 predict_proba[:, 1], predict or return value is used, in that order of
@@ -74,7 +98,13 @@ def explain(data, target, treatments, controls, model=None, structure=None):
                 (controls cause treatments and target, treatments cause target).
                 ("push", "app_opens") marks the control app_opens as caused by a treatment: it
                 is left out of the model so lifts are total effects. ("push", "coupon") between
-                treatments gives shared credit to the cause.
+                treatments credits push first: on rows with both, push gets the lift it would
+                earn without the coupon and the coupon gets the rest, synergy included.
+
+    A treatment is switched off by writing null if its column has nulls, else 0, and every
+    off cell reaches the model as that one value. The default model remembers its off values.
+    With your own model they are read from the rows you pass, so rows that are all treated
+    switch off with 0.
 
     Returns a Lift. lift.values has one column per treatment, in target units (a probability
     for a two-valued target), and lift.base_values + lift.values.sum(axis=1) is the model's
@@ -89,39 +119,46 @@ def explain(data, target, treatments, controls, model=None, structure=None):
     >>> bool((lift.values.push[pizza.push == 0] == 0).all())
     True
     """
-    treatments, structure, notes = list(treatments), list(structure or []), []
+    treatments = list(treatments)
+    structure = list(structure or [])
+    notes = []
 
     # A control caused by a treatment (or by the target) is a mediator. Holding it fixed would
     # hide the part of the lift that flows through it, so it leaves the model.
     after = _downstream([*treatments, target], structure)
     mediators = [c for c in controls if c in after]
-    if feedback := [(a, b) for a, b in structure if a in mediators and b in treatments]:
+    feedback = [m for m in mediators if _downstream([m], structure) & set(treatments)]
+    if feedback:
         raise ValueError(
-            f"{feedback}: a column caused by one treatment that causes another treatment "
-            "(treatment-confounder feedback) cannot be handled by one outcome model."
+            f"{feedback}: a control that is caused by one treatment and causes another "
+            "(treatment-confounder feedback) cannot be handled by one outcome model. Explain "
+            "the later treatment on its own, or drop the pair if the link is weak."
         )
     if mediators and model is not None:
         raise ValueError(
-            f"{mediators} come after a treatment, so pass a model that does not use them."
+            f"{mediators} come after a treatment and your model cannot be refitted without "
+            "them. Fit it without these columns and leave them out of controls."
         )
     if mediators:
         notes.append(
             f"Left {mediators} out of the model because the structure places them after a "
-            "treatment. Lifts are total effects."
+            "treatment or the target. Lifts are total effects."
         )
     controls = [c for c in controls if c not in mediators]
     return _play(data, data, target, treatments, controls, model, structure, notes)
 
 
-def what_if(lift, **treatments):
+def what_if(lift, /, **treatments):
     """Score every row again under other treatment values, with the same model.
 
-    Each keyword sets one treatment column for all rows. None switches it off. Treatments that
-    are not named stay as observed. Returns a new Lift. Its support table still counts the
-    rows of the original data, so it shows how far the scenario is from what was observed.
+    Each keyword sets one treatment column: one value for all rows, or one value per row.
+    None or 0 switches it off. Treatments that are not named stay as they are. Returns a new
+    Lift. Its support table still counts the rows as observed, so it shows how far the
+    scenario is from the data. For a column name that is not a Python name use
+    sl.what_if(lift, **{"email sent": 1}).
 
     >>> import shap_lift as sl
-    >>> pizza = sl.datasets.make_pizza()
+    >>> pizza = sl.datasets.make_pizza(2_000)
     >>> controls = ["orders_90d", "avg_basket", "household", "student", "app_user", "favorite"]
     >>> lift = sl.explain(pizza, "spend_30d", ["push", "coupon", "campaign"], controls)
     >>> everyone = sl.what_if(lift, coupon=5)
@@ -129,9 +166,19 @@ def what_if(lift, **treatments):
     >>> bool((nobody.values.coupon == 0).all())
     True
     """
+    unknown = sorted(set(treatments) - set(lift.treatments))
+    if unknown:
+        raise ValueError(f"{unknown} are not treatments. Choose from {lift.treatments}.")
     data = lift.data.assign(**treatments)
     return _play(
-        data, lift.data, lift.target, lift.treatments, lift.controls, lift.model, lift.structure, []
+        data,
+        lift.observed,
+        lift.target,
+        lift.treatments,
+        lift.controls,
+        lift.model,
+        lift.structure,
+        [],
     )
 
 
@@ -143,14 +190,15 @@ def summary(lift, by=None):
     total_lift        sum of the treatment's lift
     lift_per_treated  mean lift among treated rows
     p10, p90          spread of the lift among treated rows
-    share_of_lift     total_lift / total lift of all treatments
+    share_of_lift     total_lift / total lift of all treatments. Reads as a share only when
+                      all lifts have the same sign.
 
     by is any column of lift.data, including a treatment such as a campaign name. It gives one
-    block per level (and shares within the block). A number with more than 8 unique values is
-    cut into quartiles.
+    block per level, with shares within the block. Rows where by is null are left out. A
+    number with more than 8 unique values is cut into quartiles.
 
     >>> import shap_lift as sl
-    >>> pizza = sl.datasets.make_pizza()
+    >>> pizza = sl.datasets.make_pizza(2_000)
     >>> controls = ["orders_90d", "avg_basket", "household", "student", "app_user", "favorite"]
     >>> lift = sl.explain(pizza, "spend_30d", ["push", "coupon", "campaign"], controls)
     >>> list(sl.summary(lift).columns)[:4]
@@ -183,6 +231,18 @@ def _summarize(values):
     return out.sort_values("total_lift", ascending=False).rename_axis("treatment")
 
 
+def _is_number(column):
+    """Numbers and booleans, including True / False / None kept as Python objects."""
+    return is_numeric_dtype(column) or (column.dtype == object and infer_dtype(column) == "boolean")
+
+
+def _plain(column):
+    """A category column as ordinary values, which can be compared with each other."""
+    if isinstance(column.dtype, pd.CategoricalDtype):
+        return column.astype(column.cat.categories.dtype)
+    return column
+
+
 def _downstream(columns, structure):
     """Every column reachable from `columns` by following cause -> effect pairs."""
     found = set()
@@ -195,65 +255,79 @@ def _active(data, treatments):
     """Which treatments each row received. A number is off when null or 0, text when null."""
     on = data[treatments].notna()
     for t in treatments:
-        if is_numeric_dtype(data[t]):
+        if _is_number(data[t]):
             on[t] &= data[t] != 0
-    return on.astype(bool)
+    return on.astype(bool)  # nullable columns give pandas "boolean", numpy wants bool
 
 
 def _play(data, observed, target, treatments, controls, model, structure, notes):
     """Fit the default model if needed, play the game on `data`, and assemble the Lift.
 
-    `observed` is the data the model learned from: it fixes the category codes, the off values
-    and the support counts. It is `data` itself except in what_if.
+    `observed` is the data as it was observed: it fixes the column types, the category
+    levels, the off values and the support counts. It is `data` itself except in what_if.
     """
     columns, k = controls + treatments, len(treatments)
-    categories = {
-        c: pd.Categorical(observed[c]).categories
-        for c in columns
-        if not is_numeric_dtype(observed[c])
-    }
+
+    # Treatment -> treatment pairs, as (cause, effect) positions for ordered credit.
+    reach = {t: _downstream([t], structure) for t in treatments}
+    for t in treatments:
+        if t in reach[t]:
+            raise ValueError(f"The structure has a cycle through {t}. Remove one of its pairs.")
+    before = [
+        (i, j) for i, a in enumerate(treatments) for j, b in enumerate(treatments) if b in reach[a]
+    ]
 
     # One float matrix for the engine: numbers as they are, categories as codes, null as nan.
+    dtypes = {c: pd.Categorical(observed[c]).dtype for c in columns if not _is_number(observed[c])}
     X = np.empty((len(data), len(columns)))
     for j, c in enumerate(columns):
-        if c in categories:
-            codes = categories[c].get_indexer(data[c])  # -1 for null
+        if c in dtypes:
+            codes = dtypes[c].categories.get_indexer(data[c])  # -1 for null
             if (data[c].notna() & (codes < 0)).any():  # only a what_if can get here
-                raise ValueError(f"{c} has a value that is not in the data the model saw.")
+                raise ValueError(
+                    f"{c} has a value the model never saw. "
+                    f"Use one of {list(dtypes[c].categories)} or None."
+                )
             X[:, j] = np.where(codes < 0, np.nan, codes)
         else:
             X[:, j] = data[c].to_numpy(float, na_value=np.nan)
 
+    # Off is null where the observed column has nulls (always for text), else 0. The default
+    # model carries the off values it was fitted with, so it reads new rows the same way.
+    # Every off cell gets that one value: a column may hold both zeros and nulls.
+    active = _active(data, treatments).to_numpy()
+    seen = _active(observed, treatments)
+    fitted_off = getattr(model, "off_values_", {})
+    off = np.array(
+        [
+            fitted_off.get(t, np.nan if t in dtypes or observed[t].isna().any() else 0.0)
+            for t in treatments
+        ]
+    )
+    X[:, -k:] = np.where(active, X[:, -k:], off)
+
     def frame(X):  # what a model sees: float columns, and category columns rebuilt from codes
         out = pd.DataFrame(X, columns=columns, copy=False)
-        for c, levels in categories.items():
+        for c, dtype in dtypes.items():
             codes = np.nan_to_num(X[:, columns.index(c)], nan=-1).astype(int)
-            out[c] = pd.Categorical.from_codes(codes, levels)
+            out[c] = pd.Categorical.from_codes(codes, dtype=dtype)
         return out
 
     if model is None:
-        binary = data[target].nunique() == 2
+        # A two-valued target is modeled as the probability of its larger value.
+        y = _plain(data[target])
+        binary = y.nunique(dropna=False) == 2
         Model = HistGradientBoostingClassifier if binary else HistGradientBoostingRegressor
         model = Model(categorical_features="from_dtype", random_state=0)
-        model.fit(frame(X), data[target])
+        model.fit(frame(X), y == y.max() if binary else y)
+        model.off_values_ = dict(zip(treatments, off.tolist(), strict=True))
 
     def predict(X):
         if hasattr(model, "predict_proba"):
             return model.predict_proba(frame(X))[:, 1]
-        return np.asarray(getattr(model, "predict", model)(frame(X)), float)
-
-    active = _active(data, treatments).to_numpy()
-    seen = _active(observed, treatments)
-    # Off is null where the column has nulls (always for text), else 0.
-    off = np.array(
-        [np.nan if t in categories or observed[t].isna().any() else 0.0 for t in treatments]
-    )
-    reach = {t: _downstream([t], structure) for t in treatments}
-    if any(t in reach[t] for t in treatments):
-        raise ValueError("The structure has a cycle among the treatments.")
-    before = [  # (cause, effect) treatment positions, for ordered credit
-        (i, j) for i, a in enumerate(treatments) for j, b in enumerate(treatments) if b in reach[a]
-    ]
+        if hasattr(model, "predict"):
+            return np.asarray(model.predict(frame(X)), float)
+        return np.asarray(model(frame(X)), float)
 
     phi, base, pair_sums, sampled, combos, evaluations = game.lift_values(
         predict, X, off, active, before
@@ -262,39 +336,38 @@ def _play(data, observed, target, treatments, controls, model, structure, notes)
     # Synergy: the Shapley interaction index, averaged over rows that got both treatments.
     both = active[~sampled].T.astype(int) @ active[~sampled]
     a, b = np.triu_indices(k, 1)
+    together = both[a, b] > 0
+    a, b = a[together], b[together]
+    names = np.array(treatments, object)
     pairs = pd.DataFrame(
         {
-            "treatment_a": np.array(treatments)[a],
-            "treatment_b": np.array(treatments)[b],
+            "treatment_a": names[a],
+            "treatment_b": names[b],
             "rows_with_both": both[a, b],
-            "synergy_per_row": pair_sums[a, b] / np.maximum(both[a, b], 1),
+            "synergy_per_row": pair_sums[a, b] / both[a, b],
             "total_synergy": pair_sums[a, b],
         }
-    )
-    pairs = pairs[pairs.rows_with_both > 0]
-    pairs = pairs.sort_values("total_synergy", key=abs, ascending=False, ignore_index=True)
+    ).sort_values("total_synergy", key=abs, ascending=False, ignore_index=True)
 
-    # Support: was each combination the game asked the model about ever observed?
-    bit = 1 << np.arange(k)
-    rows_seen = pd.Series(seen.to_numpy() @ bit).value_counts()
+    # Support: how often was each combination the game asked the model about observed?
+    keys = np.concatenate([game.pack(combos), game.pack(seen.to_numpy())])
+    where = np.unique(keys, return_inverse=True)[1]
+    rows_seen = np.bincount(where[len(combos) :], minlength=where.max() + 1)
     support = pd.DataFrame(
         {
-            "combination": [
-                " + ".join(t for i, t in enumerate(treatments) if c >> i & 1) or "none"
-                for c in combos.tolist()
-            ],
-            "rows": rows_seen.reindex(combos, fill_value=0).to_numpy(),
+            "combination": [" + ".join(names[c]) or "none" for c in combos],
+            "rows": rows_seen[where[: len(combos)]],
             "evaluations": evaluations,
         }
     )
     support["thin"] = support.rows < MIN_ROWS
-    support = support.sort_values("evaluations", ascending=False, ignore_index=True)
+    support = support.sort_values(["evaluations", "rows"], ascending=False, ignore_index=True)
 
-    thin = support.evaluations[support.thin].sum() / support.evaluations.sum()
-    if thin > 0.05:
+    thin_share = support.evaluations[support.thin].sum() / support.evaluations.sum()
+    if thin_share > 0.05:
         notes.append(
-            f"{thin:.0%} of model calls rest on treatment combinations observed in fewer than "
-            f"{MIN_ROWS} rows, where the model extrapolates. See lift.support."
+            f"{thin_share:.0%} of model calls rest on treatment combinations observed in fewer "
+            f"than {MIN_ROWS} rows, where the model extrapolates. See lift.support."
         )
     for t in seen.columns[seen.all()]:
         notes.append(f"{t} is never off in the data, so its lift rests on extrapolation.")
@@ -308,6 +381,7 @@ def _play(data, observed, target, treatments, controls, model, structure, notes)
         values=pd.DataFrame(phi, data.index, treatments),
         base_values=pd.Series(base, data.index, name="base_value"),
         data=data,
+        observed=observed,
         target=target,
         treatments=treatments,
         controls=controls,

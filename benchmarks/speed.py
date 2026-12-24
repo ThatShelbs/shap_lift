@@ -15,9 +15,9 @@ import shap_lift as sl
 CONTROLS = [f"x{i}" for i in range(6)]
 
 
-def make_data(n, k, seed=0):
+def make_data(n, k):
     """Six numeric controls and k treatments that cycle through flag, amount and named."""
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(0)
     data = pd.DataFrame(rng.normal(size=(n, 6)), columns=CONTROLS)
     y = data.x0 + np.sin(data.x1) + 0.5 * data.x2 * data.x3 + rng.normal(scale=0.5, size=n)
     for j, rate in enumerate(np.linspace(0.5, 0.1, k)):

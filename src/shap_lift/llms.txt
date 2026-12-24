@@ -1,0 +1,35 @@
+# shap-lift
+
+> SHAP for treatments. Splits each row's predicted lift over doing nothing among the treatments that row received. Import as `shap_lift`.
+
+### Use it
+
+import shap_lift as sl
+lift = sl.explain(data, target, treatments, controls, model=None, structure=None)
+
+- data: pandas DataFrame, one row per customer or unit.
+- target: column name. Two unique values: lift is in probability. Otherwise: in target units.
+- treatments: list of column names. Numeric or bool: 0 or null means untreated. Text: null means untreated, so replace labels such as "none" or "control" with None first. Numeric codes for named campaigns must be converted to text first.
+- controls: list of column names known BEFORE treatment. Leave out IDs, other outcomes and anything measured after treatment.
+- model: optional fitted estimator or function that takes a DataFrame of controls + treatments. Default: gradient boosting, fitted for you.
+- structure: optional list of (cause, effect) column pairs. (treatment, control) marks the control as a mediator and drops it. (treatment, treatment) gives credit in that order.
+
+### The Lift object
+
+- lift.values: DataFrame, rows x treatments, exactly 0 where untreated.
+- lift.base_values: Series, prediction with every treatment off.
+- lift.base_values + lift.values.sum(axis=1) equals the prediction.
+- lift.pairs: synergy per pair of treatments. lift.support: how often each combination was observed. lift.notes: warnings to pass on to the user.
+
+### Functions
+
+- sl.summary(lift, by=None): DataFrame per treatment with treated, share_treated, total_lift, lift_per_treated, p10, p90, share_of_lift. by=column gives one block per level. Use by=the treatment itself to compare campaign names.
+- sl.what_if(lift, coupon=5): new Lift with everyone given that value. None switches a treatment off.
+- sl.check(lift): doubly robust second opinion with columns treated, model_lift, robust_lift, low, high, agrees, no_comparison.
+- sl.plots.bar(lift), swarm(lift, color=None), waterfall(lift, row), scatter(lift, treatment, control), dose(lift, treatment), synergy(lift), segments(lift, by): each returns a matplotlib Figure. Save with .savefig(path).
+- sl.datasets.make_pizza(n=20_000, seed=0, randomized=False), load_hillstrom(), load_thornton().
+
+### Report results honestly
+
+- Say "estimated lift". It is causal only if the controls cover everything that drives both treatment and target. sl.check cannot detect a missing control.
+- Repeat lift.notes. If the "all treatments" row of check says agrees is False, quote its robust_lift for the total. The other rows of check measure each treatment on top of the rest. They are not shares and do not add up to the total.
