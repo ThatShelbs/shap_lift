@@ -13,6 +13,15 @@ def test_readme_quickstart(tmp_path, monkeypatch):
     assert (tmp_path / "lift.png").exists()
 
 
+def test_readme_links_work_on_pypi():
+    links = re.findall(r"\]\((.*?)\)", (ROOT / "README.md").read_text(encoding="utf-8"))
+    assert links
+    for link in links:
+        assert link.startswith("https://"), f"PyPI cannot follow {link}"
+        path = re.search(r"shap_lift/(?:blob/|tree/)?main/(.*)", link)
+        assert path is None or (ROOT / path[1]).exists(), link
+
+
 def test_llms_txt_names_the_public_functions():
     text = (ROOT / "src/shap_lift/llms.txt").read_text(encoding="utf-8")
     plots = re.findall(

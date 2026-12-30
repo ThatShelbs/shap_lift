@@ -2,7 +2,15 @@
 
 **SHAP for treatments.** You sent a push, a coupon and a campaign. The customer bought. `shap-lift` tells you how much each one added over doing nothing, customer by customer.
 
-![shap-lift against a naive comparison and the truth](images/01_naive_vs_lift.png)
+![shap-lift against a naive comparison and the truth](https://raw.githubusercontent.com/ThatShelbs/shap_lift/main/images/01_naive_vs_lift.png)
+
+## Install
+
+```
+pip install shap-lift
+```
+
+Needs Python 3.11 or newer and pandas 3 or newer.
 
 ## Quickstart
 
@@ -63,31 +71,31 @@ The numbers are causal only if
 3. every control was measured before the treatments,
 4. treating one row does not affect another.
 
-`lift.notes`, `lift.support` and `sl.check` test the second. Nothing in the data can test the first. [Notebook 5](notebooks/05_can_you_trust_it.ipynb) shows what goes wrong when it fails.
+`lift.notes`, `lift.support` and `sl.check` test the second. Nothing in the data can test the first. [Notebook 5](https://github.com/ThatShelbs/shap_lift/blob/main/notebooks/05_can_you_trust_it.ipynb) shows what goes wrong when it fails.
 
 ## Learn it
 
 | Notebook | You will learn |
 |---|---|
-| [1. Which Promo Earned It?](notebooks/01_which_promo_earned_it.ipynb) | the basics, on data with known answers |
-| [2. The Do-Nothing Game](notebooks/02_the_do_nothing_game.ipynb) | Shapley values by hand, synergy, SHAP compared |
-| [3. A Real Experiment](notebooks/03_a_real_experiment.ipynb) | a 64,000 customer e-mail test, and who responds |
-| [4. Dose and Structure](notebooks/04_dose_and_structure.ipynb) | amounts, mediators, order of credit |
-| [5. Can You Trust It?](notebooks/05_can_you_trust_it.ipynb) | checks, blind spots, speed |
+| [1. Which Promo Earned It?](https://github.com/ThatShelbs/shap_lift/blob/main/notebooks/01_which_promo_earned_it.ipynb) | the basics, on data with known answers |
+| [2. The Do-Nothing Game](https://github.com/ThatShelbs/shap_lift/blob/main/notebooks/02_the_do_nothing_game.ipynb) | Shapley values by hand, synergy, SHAP compared |
+| [3. A Real Experiment](https://github.com/ThatShelbs/shap_lift/blob/main/notebooks/03_a_real_experiment.ipynb) | a 64,000 customer e-mail test, and who responds |
+| [4. Dose and Structure](https://github.com/ThatShelbs/shap_lift/blob/main/notebooks/04_dose_and_structure.ipynb) | amounts, mediators, order of credit |
+| [5. Can You Trust It?](https://github.com/ThatShelbs/shap_lift/blob/main/notebooks/05_can_you_trust_it.ipynb) | checks, blind spots, speed |
 
-`html/` holds the same notebooks as single files that open in any browser.
+The [html folder](https://github.com/ThatShelbs/shap_lift/tree/main/html) holds the same notebooks as single files that open in any browser.
 
 ## Speed
 
-A row with *m* treatments needs 2^m predictions, so cost follows what rows received and not how many treatments exist. Above 8 treatments on one row, values are sampled. `uv run python benchmarks/speed.py` measures it on your machine. If other programs keep the machine busy, set `OMP_NUM_THREADS=1`: the model's threads can stall when they compete for cores.
+A row with *m* treatments needs 2^m predictions, so cost follows what rows received and not how many treatments exist. Above 8 treatments on one row, values are sampled. From a clone, `uv run python benchmarks/speed.py` measures it on your machine. If other programs keep the machine busy, set `OMP_NUM_THREADS=1`: the model's threads can stall when they compete for cores.
 
 ## Develop
 
-The package is not on PyPI yet. From a clone of this repository:
+From a clone of [the repository](https://github.com/ThatShelbs/shap_lift):
 
 ```
 uv sync
 uv run pytest
 ```
 
-[AGENTS.md](AGENTS.md) has the repository map and the working rules, for people and coding agents alike. MIT license.
+[AGENTS.md](https://github.com/ThatShelbs/shap_lift/blob/main/AGENTS.md) has the repository map and the working rules, for people and coding agents alike. MIT license.

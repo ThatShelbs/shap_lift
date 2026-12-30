@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: If you use this software, please cite it as below.
+title: "shap-lift: SHAP for treatments"
+type: software
+authors:
+  - family-names: Temple
+    given-names: Shelby
+license: MIT
+repository-code: https://github.com/ThatShelbs/shap_lift

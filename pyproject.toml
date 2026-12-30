@@ -5,12 +5,17 @@ description = "SHAP for treatments: split each row's predicted lift over doing n
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
+authors = [{ name = "Shelby Temple" }]
 requires-python = ">=3.11"
 keywords = ["shap", "shapley", "causal inference", "uplift", "attribution", "treatment effects"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering",
     "Typing :: Typed",
 ]
@@ -20,6 +25,12 @@ dependencies = [
     "scikit-learn>=1.6",
     "matplotlib>=3.9",
 ]
+
+[project.urls]
+Homepage = "https://github.com/ThatShelbs/shap_lift"
+Documentation = "https://github.com/ThatShelbs/shap_lift#learn-it"
+Issues = "https://github.com/ThatShelbs/shap_lift/issues"
+Changelog = "https://github.com/ThatShelbs/shap_lift/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 dev = [
