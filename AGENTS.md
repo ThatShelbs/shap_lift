@@ -30,6 +30,13 @@ images/                    every chart, saved by the notebook that draws it
 html/                      the notebooks exported as single files
 ```
 
+## Release
+
+1. Set the version with `uv version 0.2.0` and add a section to `CHANGELOG.md`. Merge to `main`.
+2. From `main`: `git tag -a v0.2.0 -m v0.2.0`, then `git push origin v0.2.0`.
+
+The tag starts `.github/workflows/release.yml`, which tests, builds and publishes to PyPI. A version can never be uploaded twice.
+
 ## Rules
 
 - Write the simplest code that works. No parameter, class or helper without a clear need.
